@@ -1,0 +1,79 @@
+name: Render Remotion Video
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  render:
+    name: Render 1080x1920 video
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Chrome for Remotion
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y chromium-browser
+          echo "CHROMIUM_PATH=/usr/bin/chromium-browser" >> $GITHUB_ENV
+
+      - name: Copy voiceover audio
+        run: |
+          # Voiceover will be committed to repo or downloaded
+          # For now, create a placeholder if not present
+          if [ ! -f public/voiceover.mp3 ]; then
+            echo "WARNING: voiceover.mp3 not found in public/, using silence"
+            ffmpeg -f lavfi -i anullsrc=r=44100:cl=stereo -t 45 -c:a libmp3lame public/voiceover.mp3
+          fi
+
+      - name: Render video (silent)
+        id: render
+        run: |
+          npx remotion render src/index.tsx Root out/full_silent.mp4 \
+            --gl=angle \
+            --concurrency=4 \
+            --image-format=jpeg \
+            --jpeg-quality=92 \
+            --crf=17 \
+            --browser-executable=/usr/bin/chromium-browser
+
+      - name: Combine with voiceover
+        run: |
+          ffmpeg -y -i out/full_silent.mp4 -i public/voiceover.mp4 \
+            -map 0:v -map 1:a \
+            -c:v copy -c:a aac -b:a 192k -shortest \
+            out/final.mp4
+
+      - name: Verify output
+        run: |
+          ffprobe -v error -select_streams v:0 -show_entries stream=width,height,r_frame_rate,duration -of csv=p=0 out/final.mp4
+          ffprobe -v error -select_streams a:0 -show_entries stream=codec_name,sample_rate,channels -of csv=p=0 out/final.mp4
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-video
+          path: out/final.mp4
+          retention-days: 30
+
+      - name: Create release (on tag)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v1
+        with:
+          files: out/final.mp4
+          generate_release_notes: true
